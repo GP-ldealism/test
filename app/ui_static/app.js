@@ -25,190 +25,253 @@ const configDownload = document.getElementById("configDownload");
 const statusText = document.getElementById("statusText");
 const modeRadios = Array.from(document.querySelectorAll('input[name="maskMode"]'));
 
-const state = {
-  mode: "brush",
-  brushSize: Number(brushSize.value),
-  hasImage: false,
-  drawing: false,
-  lastPoint: null,
-  maskFile: null,
-};
+const $ = (id) => document.getElementById(id);
+const sourceCanvas = $("sourceCanvas");
+const maskCanvas = $("maskCanvas");
+const sourceContext = sourceCanvas.getContext("2d");
+const overlayContext = maskCanvas.getContext("2d");
+// The submitted mask is separate from the translucent blue display layer.
+const maskData = document.createElement("canvas");
+maskData.width = maskData.height = 256;
+const maskContext = maskData.getContext("2d", { willReadFrequently: true });
+const state = { mode: "brush", tool: "draw", hasImage: false, hasMask: false,
+  busy: false, pointer: null, lastPoint: null, history: [], area: 0, hasResult: false };
+const modeInputs = [...document.querySelectorAll('input[name="maskMode"]')];
 
 function showError(message) {
-  errorBox.textContent = message;
-  errorBox.hidden = false;
+  $("errorBox").textContent = message;
+  $("errorBox").hidden = false;
 }
-
-function clearError() {
-  errorBox.hidden = true;
-  errorBox.textContent = "";
+function clearError() { $("errorBox").hidden = true; $("errorBox").textContent = ""; }
+function status(message, badge) {
+  $("statusText").textContent = message;
+  if (badge) $("resultBadge").textContent = badge;
 }
-
-function drawPlaceholder() {
-  sourceContext.fillStyle = "#cccccc";
-  sourceContext.fillRect(0, 0, 256, 256);
-  sourceContext.fillStyle = "#72878a";
-  sourceContext.font = '12px "Microsoft YaHei", sans-serif';
-  sourceContext.textAlign = "center";
-  sourceContext.fillText("等待原图", 128, 132);
+function updateControls() {
+  const locked = state.busy || state.pointer !== null;
+  for (const id of ["fileInput", "budgetSelect", "seedInput"]) $(id).disabled = locked;
+  modeInputs.forEach((input) => { input.disabled = locked; });
+  for (const id of ["brushSize", "drawTool", "eraseTool", "clearMask"]) {
+    $(id).disabled = locked || !state.hasImage || state.mode !== "brush";
+  }
+  $("undoMask").disabled = locked || !state.history.length || state.mode !== "brush";
+  $("maskFileInput").disabled = locked || !state.hasImage;
+  for (const id of ["previewButton", "repairButton"]) {
+    $(id).disabled = locked || !state.hasImage || (state.mode === "upload" && !state.hasMask);
+  }
+  $("uploadZone").setAttribute("aria-disabled", String(locked));
+  maskCanvas.classList.toggle("passive", state.busy || !state.hasImage || state.mode !== "brush");
 }
-
-function setBusy(busy, label) {
-  previewButton.disabled = busy;
-  repairButton.disabled = busy;
-  repairButton.textContent = busy ? label : "开始修复";
+function setBusy(busy, action = "") {
+  state.busy = busy;
+  $("workspace").setAttribute("aria-busy", String(busy));
+  $("statusText").classList.toggle("busy", busy);
+  $("previewButton").textContent = busy && action === "preview" ? "生成预览中…" : "预览修复区域";
+  $("repairButton").textContent = busy && action === "repair" ? "正在修复…" : "开始修复 →";
+  updateControls();
 }
-
-function clearMask() {
-  maskContext.clearRect(0, 0, 256, 256);
-  updateMaskStatus();
+function invalidateResult(message = "输入已更新，请重新预览或开始修复。") {
+  state.hasResult = false;
+  $("emptyState").hidden = false;
+  for (const id of ["resultView", "resultFigure", "compareView", "resultControls", "metrics", "downloadRow"]) $(id).hidden = true;
+  for (const id of ["resultImage", "previewImage", "maskPreviewImage", "compareBefore", "compareAfter"]) $(id).removeAttribute("src");
+  for (const id of ["resultDownload", "configDownload"]) $(id).removeAttribute("href");
+  clearError();
+  status(message, state.hasImage ? "待修复" : "等待输入");
 }
-
-function updateMaskStatus() {
-  const pixels = maskContext.getImageData(0, 0, 256, 256).data;
-  let marked = 0;
-  for (let index = 0; index < pixels.length; index += 4) {
-    const alpha = pixels[index + 3];
-    const luminance = (pixels[index] + pixels[index + 1] + pixels[index + 2]) / 3;
-    if (state.mode === "upload" ? luminance >= 128 && alpha > 0 : alpha > 0) {
-      marked += 1;
+function renderMask() {
+  const pixels = maskContext.getImageData(0, 0, 256, 256);
+  const overlay = overlayContext.createImageData(256, 256);
+  let count = 0;
+  for (let i = 0; i < pixels.data.length; i += 4) {
+    const missing = state.mode === "brush" ? pixels.data[i + 3] > 0 : pixels.data[i] >= 128;
+    if (missing) {
+      overlay.data.set([65, 114, 255, 140], i);
+      count++;
     }
   }
-  const ratio = marked / (256 * 256);
-  maskStatus.textContent = ratio > 0 ? `已标记 ${(ratio * 100).toFixed(1)}%` : "未标记区域";
+  overlayContext.putImageData(overlay, 0, 0);
+  state.area = count / (256 * 256);
+  $("maskStatus").textContent = !state.hasImage ? "尚未上传图片" : count ? `已标记 ${(state.area * 100).toFixed(1)}% 的区域` : "未标记区域 · 将直接返回原图";
 }
-
-function setMode(mode) {
-  state.mode = mode;
-  uploadMaskField.hidden = mode !== "upload";
-  maskCanvas.classList.toggle("passive", mode === "upload");
-  brushSize.disabled = mode === "upload";
-  state.maskFile = null;
-  maskFileInput.value = "";
-  clearMask();
-  clearError();
+function saveUndo() {
+  state.history.push(maskContext.getImageData(0, 0, 256, 256));
+  if (state.history.length > 20) state.history.shift();
 }
-
-function loadSourceFile(file) {
-  if (!file || !file.type.startsWith("image/")) {
-    showError("请选择 PNG 或 JPG 图片。");
-    return;
+function resetMask() {
+  maskContext.clearRect(0, 0, 256, 256);
+  state.hasMask = false;
+  state.history = [];
+  $("maskFileInput").value = "";
+  renderMask();
+  updateControls();
+}
+async function decodeFile(file) {
+  if (file.type && !["image/png", "image/jpeg", "image/webp", "image/bmp", "image/x-ms-bmp"].includes(file.type)) {
+    throw new Error("请选择 PNG、JPG、WebP 或 BMP 图片。");
   }
-  const reader = new FileReader();
-  reader.onload = () => {
+  const url = URL.createObjectURL(file);
+  try {
     const image = new Image();
-    image.onload = () => {
-      sourceContext.clearRect(0, 0, 256, 256);
+    image.src = url;
+    await image.decode();
+    return image;
+  } catch {
+    throw new Error("无法读取这张图片，请检查文件或换一张图片。");
+  } finally { URL.revokeObjectURL(url); }
+}
+async function loadFile(file, asMask = false) {
+  if (!file || state.busy || state.pointer !== null) return;
+  clearError();
+  setBusy(true);
+  status(asMask ? "正在读取掩码…" : "正在读取图片…", "读取中");
+  try {
+    const image = await decodeFile(file);
+    if (asMask) {
+      maskContext.clearRect(0, 0, 256, 256);
+      maskContext.imageSmoothingEnabled = false;
+      maskContext.drawImage(image, 0, 0, 256, 256);
+      const pixels = maskContext.getImageData(0, 0, 256, 256);
+      for (let i = 0; i < pixels.data.length; i += 4) {
+        const value = Math.round(.299 * pixels.data[i] + .587 * pixels.data[i + 1] + .114 * pixels.data[i + 2]) >= 128 ? 255 : 0;
+        pixels.data.set([value, value, value, 255], i);
+      }
+      maskContext.putImageData(pixels, 0, 0);
+      state.hasMask = true;
+      renderMask();
+      invalidateResult("掩码已载入，可预览区域或开始修复。");
+    } else {
+      sourceContext.fillStyle = "#fff";
+      sourceContext.fillRect(0, 0, 256, 256);
       sourceContext.drawImage(image, 0, 0, 256, 256);
       state.hasImage = true;
-      fileLabel.textContent = file.name;
-      state.maskFile = null;
-      maskFileInput.value = "";
-      clearMask();
-      clearError();
-    };
-    image.onerror = () => showError("图片读取失败，请更换文件后重试。");
-    image.src = reader.result;
-  };
-  reader.onerror = () => showError("图片读取失败，请更换文件后重试。");
-  reader.readAsDataURL(file);
-}
-
-function loadMaskFile(file) {
-  if (!file || !file.type.startsWith("image/")) {
-    showError("请选择 PNG 或 JPG 掩码。");
-    return;
+      $("canvasPlaceholder").hidden = true;
+      $("uploadTitle").textContent = "图片已载入 · 点击更换";
+      $("fileLabel").textContent = `${file.name} · ${image.naturalWidth} × ${image.naturalHeight}`;
+      $("fileLabel").title = file.name;
+      resetMask();
+      invalidateResult(state.mode === "brush" ? "图片已就绪，请在左侧涂抹需要修复的区域。" : "图片已就绪，请选择对应的黑白掩码。");
+    }
+  } catch (error) {
+    showError(error.message);
+    status("文件未载入，请重新选择。现有图片和结果仍可使用。", "读取失败");
+    // Allow selecting the same file again after a decode failure.
+    (asMask ? $("maskFileInput") : $("fileInput")).value = "";
+  } finally {
+    setBusy(false);
   }
-  const reader = new FileReader();
-  reader.onload = () => {
-    const image = new Image();
-    image.onload = () => {
-      maskContext.clearRect(0, 0, 256, 256);
-      maskContext.globalCompositeOperation = "source-over";
-      maskContext.fillStyle = "#000000";
-      maskContext.fillRect(0, 0, 256, 256);
-      maskContext.drawImage(image, 0, 0, 256, 256);
-      state.maskFile = file;
-      updateMaskStatus();
-      clearError();
-    };
-    image.onerror = () => showError("掩码读取失败，请更换文件后重试。");
-    image.src = reader.result;
-  };
-  reader.onerror = () => showError("掩码读取失败，请更换文件后重试。");
-  reader.readAsDataURL(file);
 }
-
 function pointerPosition(event) {
   const rect = maskCanvas.getBoundingClientRect();
-  return {
-    x: ((event.clientX - rect.left) / rect.width) * 256,
-    y: ((event.clientY - rect.top) / rect.height) * 256,
-  };
+  return { x: Math.max(0, Math.min(256, (event.clientX - rect.left) * 256 / rect.width)),
+    y: Math.max(0, Math.min(256, (event.clientY - rect.top) * 256 / rect.height)) };
 }
-
-function applyContext() {
+function drawStroke(point, previous) {
   maskContext.save();
-  maskContext.lineWidth = state.brushSize;
-  maskContext.lineCap = "round";
-  maskContext.lineJoin = "round";
-  maskContext.globalCompositeOperation = "source-over";
-  maskContext.fillStyle = "#ffffff";
-  maskContext.strokeStyle = "#ffffff";
-}
-
-function paintDot(point) {
-  applyContext();
+  maskContext.globalCompositeOperation = state.tool === "erase" ? "destination-out" : "source-over";
+  maskContext.fillStyle = maskContext.strokeStyle = "#fff";
+  maskContext.lineWidth = Number($("brushSize").value);
+  maskContext.lineCap = maskContext.lineJoin = "round";
   maskContext.beginPath();
-  maskContext.arc(point.x, point.y, state.brushSize / 2, 0, Math.PI * 2);
-  maskContext.fill();
+  if (previous) {
+    maskContext.moveTo(previous.x, previous.y);
+    maskContext.lineTo(point.x, point.y);
+    maskContext.stroke();
+  } else {
+    maskContext.arc(point.x, point.y, maskContext.lineWidth / 2, 0, Math.PI * 2);
+    maskContext.fill();
+  }
   maskContext.restore();
+  renderMask();
 }
+function stopDrawing(event) {
+  if (state.pointer !== event.pointerId) return;
+  state.pointer = null;
+  state.lastPoint = null;
+  updateControls();
+}
+maskCanvas.addEventListener("pointerdown", (event) => {
+  if (!state.hasImage || state.busy || state.mode !== "brush" || state.pointer !== null || event.button !== 0) return;
+  event.preventDefault();
+  saveUndo();
+  invalidateResult();
+  state.pointer = event.pointerId;
+  state.lastPoint = pointerPosition(event);
+  maskCanvas.setPointerCapture(event.pointerId);
+  drawStroke(state.lastPoint);
+  updateControls();
+});
+maskCanvas.addEventListener("pointermove", (event) => {
+  if (state.pointer !== event.pointerId) return;
+  drawStroke(pointerPosition(event), state.lastPoint);
+  state.lastPoint = pointerPosition(event);
+});
+for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) maskCanvas.addEventListener(type, stopDrawing);
 
-function paintSegment(from, to) {
-  applyContext();
-  maskContext.beginPath();
-  maskContext.moveTo(from.x, from.y);
-  maskContext.lineTo(to.x, to.y);
-  maskContext.stroke();
-  maskContext.restore();
-}
+$("fileInput").addEventListener("change", (event) => loadFile(event.target.files[0]));
+$("maskFileInput").addEventListener("change", (event) => loadFile(event.target.files[0], true));
+for (const type of ["dragenter", "dragover"]) $("uploadZone").addEventListener(type, (event) => {
+  event.preventDefault();
+  if (!state.busy && state.pointer === null) $("uploadZone").classList.add("dragging");
+});
+$("uploadZone").addEventListener("dragleave", () => $("uploadZone").classList.remove("dragging"));
+$("uploadZone").addEventListener("drop", (event) => {
+  event.preventDefault();
+  $("uploadZone").classList.remove("dragging");
+  loadFile(event.dataTransfer.files[0]);
+});
+// Prevent dropping a file outside the upload zone from navigating away.
+window.addEventListener("dragover", (event) => event.preventDefault());
+window.addEventListener("drop", (event) => event.preventDefault());
+modeInputs.forEach((input) => input.addEventListener("change", () => {
+  state.mode = input.value;
+  $("uploadMaskField").hidden = state.mode !== "upload";
+  $("brushToolbar").hidden = state.mode !== "brush";
+  resetMask();
+  invalidateResult(state.mode === "upload" ? "请选择黑白掩码：白色为修复区，黑色为保留区。" : "请在图片上涂抹需要修复的区域。");
+}));
+$("brushSize").addEventListener("input", () => { $("brushSizeValue").textContent = $("brushSize").value; });
+for (const [id, tool] of [["drawTool", "draw"], ["eraseTool", "erase"]]) $(id).addEventListener("click", () => {
+  state.tool = tool;
+  $("drawTool").setAttribute("aria-pressed", String(tool === "draw"));
+  $("eraseTool").setAttribute("aria-pressed", String(tool === "erase"));
+});
+$("clearMask").addEventListener("click", () => {
+  saveUndo();
+  maskContext.clearRect(0, 0, 256, 256);
+  renderMask();
+  invalidateResult("标记已清空。未标记区域时，将直接返回原图。");
+  updateControls();
+});
+$("undoMask").addEventListener("click", () => {
+  if (!state.history.length) return;
+  maskContext.putImageData(state.history.pop(), 0, 0);
+  renderMask();
+  invalidateResult("已撤销上一步标记，请重新预览或开始修复。");
+  updateControls();
+});
+$("budgetSelect").addEventListener("change", () => invalidateResult());
+$("seedInput").addEventListener("input", () => invalidateResult());
 
 function canvasBlob(canvas) {
-  return new Promise((resolve, reject) => {
-    canvas.toBlob((blob) => {
-      if (blob) {
-        resolve(blob);
-      } else {
-        reject(new Error("图片导出失败，请重试。"));
-      }
-    }, "image/png");
-  });
+  return new Promise((resolve, reject) => canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error("无法编码图片，请重新上传。")), "image/png"));
 }
-
-async function buildForm() {
+async function requestJson(endpoint) {
   const form = new FormData();
-  form.append("image", await canvasBlob(sourceCanvas), "source.png");
-  form.append("mask", await canvasBlob(maskCanvas), "mask.png");
+  form.append("image", await canvasBlob(sourceCanvas), "image.png");
+  form.append("mask", await canvasBlob(maskData), "mask.png");
   form.append("mode", state.mode);
-  form.append("budget", document.getElementById("budgetSelect").value);
-  form.append("seed", document.getElementById("seedInput").value);
-  return form;
-}
-
-async function requestJson(endpoint, form) {
-  const response = await fetch(endpoint, { method: "POST", body: form });
+  form.append("budget", $("budgetSelect").value);
+  form.append("seed", $("seedInput").value);
+  let response;
+  try { response = await fetch(endpoint, { method: "POST", body: form }); }
+  catch { throw new Error("无法连接修复服务，请检查服务是否运行后重试。"); }
   let payload;
-  try {
-    payload = await response.json();
-  } catch (error) {
-    throw new Error("服务返回格式异常，请查看终端日志。");
-  }
+  try { payload = await response.json(); }
+  catch { throw new Error("服务返回了无法解析的响应，请重试或查看服务日志。"); }
   if (!response.ok) {
-    if (Array.isArray(payload.detail)) {
-      throw new Error(payload.detail.map((item) => item.msg).join("；"));
-    }
-    throw new Error(payload.detail || "请求失败，请重试。");
+    const detail = Array.isArray(payload.detail) ? payload.detail.map((item) => item.msg).join("；") : payload.detail;
+    throw new Error(detail || "请求失败，请重试。");
   }
   return payload;
 }
@@ -230,18 +293,11 @@ function renderResult(payload) {
   emptyState.hidden = true;
   resultView.hidden = false;
 }
-
-function validateRequest() {
-  if (!state.hasImage) {
-    showError("请先选择原图。");
-    return false;
-  }
-  if (state.mode === "upload" && !state.maskFile) {
-    showError("请上传黑白掩码。");
-    return false;
-  }
-  clearError();
-  return true;
+function updateComparison() {
+  const value = $("compareRange").value;
+  $("compareBefore").style.clipPath = `inset(0 ${100 - Number(value)}% 0 0)`;
+  $("compareDivider").style.left = `${value}%`;
+  $("compareValue").textContent = `${value}%`;
 }
 
 fileInput.addEventListener("change", (event) => {
@@ -356,18 +412,39 @@ repairButton.addEventListener("click", async () => {
   if (!validateRequest()) {
     return;
   }
-  setBusy(true, "模型加载与修复中…");
-  statusText.textContent = "修复中...";
+  if (action === "repair") invalidateResult();
+  setBusy(true, action);
+  status(action === "preview" ? "正在生成区域预览…" : "正在加载模型并修复，请稍候。首次运行可能需要更长时间。", action === "preview" ? "预览中" : "修复中");
   try {
-    const payload = await requestJson("/api/repair", await buildForm());
-    renderResult(payload);
+    const payload = await requestJson(`/api/${action}`);
+    $("previewImage").src = payload.preview_url || payload.preview_data;
+    $("maskPreviewImage").src = payload.mask_url || payload.mask_data;
+    $("emptyState").hidden = true;
+    $("resultView").hidden = false;
+    if (action === "repair") {
+      state.hasResult = true;
+      $("resultImage").src = $("compareAfter").src = payload.result_url;
+      $("compareBefore").src = payload.preview_url;
+      $("resultDownload").href = payload.result_url;
+      $("configDownload").href = payload.config_url;
+      for (const id of ["resultControls", "metrics", "downloadRow"]) $(id).hidden = false;
+      selectResultView(false);
+      $("compareRange").value = "50";
+      updateComparison();
+      const info = payload.status;
+      $("areaMetric").textContent = `${(info.missing_area * 100).toFixed(1)}%`;
+      $("timeMetric").textContent = `${info.elapsed_seconds.toFixed(1)} s`;
+      $("nfeMetric").textContent = String(info.nfe);
+      status(`${info.message} · K=${info.k}`, "已完成");
+    } else {
+      status(state.hasResult ? "修复结果已保留，区域预览已更新。" : `预览已生成 · 修复面积 ${(payload.missing_area * 100).toFixed(1)}%。确认后点击「开始修复」。`, state.hasResult ? "已完成" : "预览就绪");
+    }
   } catch (error) {
     showError(error.message);
-    statusText.textContent = "修复未完成。";
-  } finally {
-    setBusy(false);
-  }
-});
-
-drawPlaceholder();
-updateMaskStatus();
+    status(action === "preview" ? "预览失败，请检查提示后重试。" : "修复失败，请检查提示后重试。", "需要处理");
+  } finally { setBusy(false); }
+}
+$("previewButton").addEventListener("click", () => run("preview"));
+$("repairButton").addEventListener("click", () => run("repair"));
+renderMask();
+updateControls();
