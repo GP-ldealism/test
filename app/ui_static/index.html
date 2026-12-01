@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>LanPaint 图像修复</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/static/style.css?v=16">
-  <script src="/static/app.js?v=16" defer></script>
+  <link rel="stylesheet" href="/static/style.css?v=18">
+  <script src="/static/app.js?v=18" defer></script>
 </head>
 <body style="background: #eee">
   <main class="shell workspace">
@@ -95,9 +95,24 @@
         </div>
 
         <div class="result-view" id="resultView" hidden>
-          <figure class="result-figure">
-            <img id="resultImage" alt="修复结果">
-          </figure>
+          <div class="result-grid">
+            <figure class="result-figure">
+              <img id="originalImage" alt="原图">
+              <figcaption>原图（待修复）</figcaption>
+            </figure>
+            <figure class="result-figure">
+              <img id="resultImage" alt="修复结果">
+              <figcaption>修复结果</figcaption>
+            </figure>
+            <figure class="result-figure">
+              <img id="previewImage" alt="遮挡输入">
+              <figcaption>遮挡输入</figcaption>
+            </figure>
+            <figure class="result-figure">
+              <img id="maskPreviewImage" alt="实际修复区域">
+              <figcaption>实际修复区域</figcaption>
+            </figure>
+          </div>
 
           <div class="download-row">
             <a class="button secondary" id="resultDownload" href="#" download="result.png">下载结果图</a>
@@ -105,18 +120,6 @@
           </div>
 
           <p class="status-line" id="statusText" aria-live="polite"></p>
-
-          <div class="thumb-row">
-            <figure>
-              <img id="previewImage" alt="遮挡输入预览">
-              <figcaption>遮挡输入</figcaption>
-            </figure>
-            <figure>
-            <figure>
-              <img id="maskPreviewImage" alt="实际修复区域">
-              <figcaption>实际修复区域</figcaption>
-            </figure>
-          </div>
         </div>
       </div>
     </section>

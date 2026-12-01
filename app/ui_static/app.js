@@ -17,6 +17,7 @@ const errorBox = document.getElementById("errorBox");
 const emptyState = document.getElementById("emptyState");
 const resultView = document.getElementById("resultView");
 const resultImage = document.getElementById("resultImage");
+const originalImage = document.getElementById("originalImage");
 const previewImage = document.getElementById("previewImage");
 const maskPreviewImage = document.getElementById("maskPreviewImage");
 const resultDownload = document.getElementById("resultDownload");
@@ -215,6 +216,7 @@ async function requestJson(endpoint, form) {
 function renderResult(payload) {
   const status = payload.status || {};
   resultImage.src = payload.result_url;
+  originalImage.src = payload.original_url;
   previewImage.src = payload.preview_url;
   maskPreviewImage.src = payload.mask_url;
   resultDownload.href = payload.result_url;
@@ -336,8 +338,10 @@ previewButton.addEventListener("click", async () => {
   setBusy(true, "生成预览中…");
   try {
     const payload = await requestJson("/api/preview", await buildForm());
+    originalImage.src = payload.original_data;
     previewImage.src = payload.preview_data;
     maskPreviewImage.src = payload.mask_data;
+    resultImage.removeAttribute("src");
     emptyState.hidden = true;
     resultView.hidden = false;
     statusText.textContent = "预览效果";

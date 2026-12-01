@@ -184,6 +184,7 @@ def run_repair(
     base = f"/runs/{run_dir.name}"
     return {
         "run_id": run_dir.name,
+        "original_url": f"{base}/original.png",
         "preview_url": f"{base}/input_preview.png",
         "mask_url": f"{base}/mask.png",
         "result_url": f"{base}/result.png",
@@ -215,11 +216,12 @@ def preview(
         normalized_mode = _normalize_mode(mode)
         if normalized_mode == "upload" and mask_image is None:
             raise UIValidationError("请上传掩码：白色表示修复区域，黑色表示保留区域。")
-        _, binary_mask, preview_image = prepare_input(source, mask_image, normalized_mode)
+        original_image, binary_mask, preview_image = prepare_input(source, mask_image, normalized_mode)
     except UIValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     mask_array = np.asarray(binary_mask) > 0
     return {
+        "original_data": _png_data_url(original_image),
         "preview_data": _png_data_url(preview_image),
         "mask_data": _png_data_url(binary_mask),
         "missing_area": float(mask_array.mean()),
